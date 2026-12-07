@@ -76,6 +76,13 @@ ok_icon()   { add_result "OK" "✅" "$1"; }
 warn_icon() { add_result "WARN" "⚠️" "$1"; }
 crit_icon() { add_result "CRITICAL" "🔴" "$1"; }
 
+# Raw value of ATA SMART attribute $1 from `smartctl -A` output $2 (0 if absent).
+smart_raw() {
+    local v
+    v=$(awk -v id="$1" '$1 == id { v = $10; sub(/[^0-9].*/, "", v); print v; exit }' <<< "$2")
+    [[ "$v" =~ ^[0-9]+$ ]] && echo "$v" || echo 0
+}
+
 # --- 1. System overview ------------------------------------------------------
 RPT+="SYSTEM"$'\n'
 RPT+="OS: ${OSVER}"$'\n'
@@ -156,9 +163,10 @@ if (( HAS_SM == 0 )); then
     warn_icon "smartctl not installed"
 else
     # ZFS zvols (/dev/zd*) are virtual block devices and do not expose SMART.
+    # Zero-size disks (for example an empty SD card reader) have no SMART data.
     mapfile -t smart_devices < <(
-        lsblk -dnpo NAME,TYPE 2>/dev/null \
-            | awk '$2 == "disk" && $1 !~ /^\/dev\/zd[0-9]+$/ {print $1}'
+        lsblk -dnpbo NAME,TYPE,SIZE 2>/dev/null \
+            | awk '$2 == "disk" && $3 > 0 && $1 !~ /^\/dev\/zd[0-9]+$/ {print $1}'
     )
 
     if (( ${#smart_devices[@]} == 0 )); then
@@ -205,14 +213,45 @@ else
                 ok_icon "🌡️ ${real_dev}: ${temp}°C"
             fi
         fi
+
+        # The overall SMART result can still read PASSED on a drive that is
+        # already failing, so also check the counters that predict failure.
+        # ATA: 5 = reallocated, 197 = pending, 198 = offline uncorrectable.
+        realloc=$(smart_raw 5 "$smart_attrs")
+        pending=$(smart_raw 197 "$smart_attrs")
+        uncorr=$(smart_raw 198 "$smart_attrs")
+        sector_text="${real_dev}: ${realloc} reallocated, ${pending} pending, ${uncorr} uncorrectable sectors"
+        if (( pending > 0 || uncorr > 0 )); then
+            crit_icon "${sector_text} — back up and replace drive"
+        elif (( realloc > 0 )); then
+            warn_icon "${sector_text} — watch this drive"
+        fi
+
+        # NVMe: media errors and the controller's critical warning flags.
+        media_err=$(awk -F: '/^Media and Data Integrity Errors/ {gsub(/[^0-9]/, "", $2); print $2; exit}' <<< "$smart_attrs")
+        crit_warn=$(awk -F: '/^Critical Warning/ {gsub(/[[:space:]]/, "", $2); print $2; exit}' <<< "$smart_attrs")
+        if [[ "$media_err" =~ ^[0-9]+$ ]] && (( media_err > 0 )); then
+            crit_icon "${real_dev}: ${media_err} NVMe media/data integrity errors"
+        fi
+        if [[ -n "$crit_warn" && "$crit_warn" != "0x00" ]]; then
+            crit_icon "${real_dev}: NVMe critical warning ${crit_warn}"
+        fi
+
+        # Most recent SMART self-test (ATA log format: "# 1  Short offline ...").
+        last_test=$(smartctl -l selftest "$real_dev" 2>/dev/null | awk '/^# *1[[:space:]]/ {print; exit}')
+        if echo "$last_test" | grep -qi 'fail' && ! echo "$last_test" | grep -qi 'without error'; then
+            crit_icon "${real_dev}: last SMART self-test failed ($(echo "$last_test" | awk '{$1=$2=""; print}' | xargs))"
+        fi
     done
 fi
 
 # --- 5. mdadm RAID status ----------------------------------------------------
 RPT+=$'\nRAID\n'
 
-if (( HAS_MD == 0 )); then
-    warn_icon "mdadm not installed"
+if ! grep -q '^md' /proc/mdstat 2>/dev/null; then
+    RPT+="ℹ️ No active md arrays — skipped"$'\n'
+elif (( HAS_MD == 0 )); then
+    warn_icon "mdadm not installed but md arrays are present"
 else
     # Read current arrays from /proc/mdstat
     while IFS= read -r mdname; do
@@ -245,10 +284,6 @@ else
         fi
     done < <(grep '^md' /proc/mdstat 2>/dev/null | awk '{print $1}')
 
-    # If no arrays found, mention it
-    if ! grep -q '^md' /proc/mdstat 2>/dev/null; then
-        RPT+="ℹ️ No active md arrays — skipped"$'\n'
-    fi
 fi
 
 # --- 6. ZFS pool status -----------------------------------------------------
@@ -408,8 +443,8 @@ fi
 
 telegram_request() {
     local -a form_args=(
-        -F "chat_id=${CHAT_ID}"
-        -F "text=${message}"
+        --form-string "chat_id=${CHAT_ID}"
+        --form-string "text=${message}"
     )
 
     curl -sS --connect-timeout 5 --max-time 15 \
