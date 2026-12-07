@@ -29,8 +29,8 @@ These commands require root access.
 apt update
 apt install -y curl iproute2 procps util-linux smartmontools mdadm cron
 
-git clone https://github.com/wilson1442/server-health-check.git
-cd server-health-check
+git clone https://github.com/wilson1442/server-health-check.git /opt/server-health-check
+cd /opt/server-health-check
 install -m 0755 server-health-check.sh /usr/local/sbin/server-health-check.sh
 ```
 
@@ -53,11 +53,20 @@ https://api.telegram.org/bot<YOUR_TOKEN>/getUpdates
 
 Group and channel IDs are usually negative, such as `-1001234567890`.
 
+4. Create `.env` from the example and fill in both values. Keep it readable by
+   root only. `.env` is listed in `.gitignore`; never commit it.
+
+```bash
+cd /opt/server-health-check
+cp .env.example .env
+chmod 600 .env
+nano .env
+```
+
 ## Test it
 
 ```bash
-TELEGRAM_BOT_TOKEN="<YOUR_TOKEN>" \
-TELEGRAM_CHAT_ID="<YOUR_CHAT_ID>" \
+set -a; . /opt/server-health-check/.env; set +a
 /usr/local/sbin/server-health-check.sh
 ```
 
@@ -71,24 +80,16 @@ Open root's crontab:
 crontab -e
 ```
 
-Add this line to run the check every four hours:
+Add this line to run the check every four hours. It loads the credentials
+from `.env`, so the token never appears in the crontab:
 
 ```cron
-0 */4 * * * TELEGRAM_BOT_TOKEN="<YOUR_TOKEN>" TELEGRAM_CHAT_ID="<YOUR_CHAT_ID>" /usr/local/sbin/server-health-check.sh >> /var/log/health-check.log 2>&1
+0 */4 * * * set -a; . /opt/server-health-check/.env; set +a; /usr/local/sbin/server-health-check.sh >> /var/log/health-check.log 2>&1
 ```
 
 ### Alternative: systemd timer
 
-To keep the token out of the crontab and process list, put the credentials in a
-root-only file and run the script from a systemd timer:
-
-```bash
-install -m 600 /dev/null /etc/server-health-check.env
-cat > /etc/server-health-check.env <<'EOF'
-TELEGRAM_BOT_TOKEN=<YOUR_TOKEN>
-TELEGRAM_CHAT_ID=<YOUR_CHAT_ID>
-EOF
-```
+systemd can read the same `.env` file directly:
 
 `/etc/systemd/system/server-health-check.service`:
 
@@ -100,7 +101,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-EnvironmentFile=/etc/server-health-check.env
+EnvironmentFile=/opt/server-health-check/.env
 ExecStart=/usr/local/sbin/server-health-check.sh
 ```
 
@@ -129,7 +130,7 @@ systemctl enable --now server-health-check.timer
 Pull the latest version from the cloned repository, then reinstall the script:
 
 ```bash
-cd ~/server-health-check
+cd /opt/server-health-check
 git pull --ff-only origin main
 install -m 0755 server-health-check.sh /usr/local/sbin/server-health-check.sh
 ```
