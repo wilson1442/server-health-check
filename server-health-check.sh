@@ -21,6 +21,11 @@
 
 set -uo pipefail
 
+# cron runs jobs with a minimal PATH (/usr/bin:/bin) that omits /usr/sbin,
+# where smartctl and mdadm live. Set a known PATH so `command -v` and the
+# tool calls work identically from cron and an interactive root shell.
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
 # --- Config ------------------------------------------------------------------
 BOT_TOKEN="${TELEGRAM_BOT_TOKEN:?Set TELEGRAM_BOT_TOKEN before running}"
 CHAT_ID="${TELEGRAM_CHAT_ID:?Set TELEGRAM_CHAT_ID (group/channel ID) before running}"
