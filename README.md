@@ -7,8 +7,12 @@ health and sends one summary to Telegram.
 
 - CPU load and memory use
 - Mounted filesystem usage
-- SMART health and temperature for physical disks (virtual ZFS volumes are skipped)
-- Linux software RAID (`mdadm`)
+- SMART health and temperature for physical disks (virtual ZFS volumes and
+  zero-size devices such as empty card readers are skipped)
+- Drive failure warning signs the overall SMART result can miss: reallocated,
+  pending and offline-uncorrectable sectors (ATA attributes 5, 197 and 198), a
+  failed most-recent self-test, and NVMe media errors or critical warnings
+- Linux software RAID (`mdadm`), only when md arrays exist
 - ZFS pool health, capacity, scans/resilvers, and data errors
 - Default route, local addresses, DNS, and external IP
 - Swap use and last boot time
@@ -30,8 +34,9 @@ cd server-health-check
 install -m 0755 server-health-check.sh /usr/local/sbin/server-health-check.sh
 ```
 
-`smartmontools` and `mdadm` are optional if the server does not use those
-features. Their absence is reported as a warning. ZFS pools are checked when
+`smartmontools` is optional, but without it the drive checks are skipped and a
+warning is reported. `mdadm` is only needed on servers with md RAID arrays; it
+is reported missing only when arrays are present. ZFS pools are checked when
 the `zpool` command (provided by `zfsutils-linux`) is available; otherwise that
 section is skipped without changing the overall status.
 
@@ -72,6 +77,53 @@ Add this line to run the check every four hours:
 0 */4 * * * TELEGRAM_BOT_TOKEN="<YOUR_TOKEN>" TELEGRAM_CHAT_ID="<YOUR_CHAT_ID>" /usr/local/sbin/server-health-check.sh >> /var/log/health-check.log 2>&1
 ```
 
+### Alternative: systemd timer
+
+To keep the token out of the crontab and process list, put the credentials in a
+root-only file and run the script from a systemd timer:
+
+```bash
+install -m 600 /dev/null /etc/server-health-check.env
+cat > /etc/server-health-check.env <<'EOF'
+TELEGRAM_BOT_TOKEN=<YOUR_TOKEN>
+TELEGRAM_CHAT_ID=<YOUR_CHAT_ID>
+EOF
+```
+
+`/etc/systemd/system/server-health-check.service`:
+
+```ini
+[Unit]
+Description=Server health check report to Telegram
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/server-health-check.env
+ExecStart=/usr/local/sbin/server-health-check.sh
+```
+
+`/etc/systemd/system/server-health-check.timer` (every 3 days at 08:00):
+
+```ini
+[Unit]
+Description=Run server health check every 3 days
+
+[Timer]
+OnCalendar=*-*-01/3 08:00:00
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target
+```
+
+```bash
+systemctl daemon-reload
+systemctl enable --now server-health-check.timer
+```
+
 ## Update
 
 Pull the latest version from the cloned repository, then reinstall the script:
@@ -87,6 +139,10 @@ install -m 0755 server-health-check.sh /usr/local/sbin/server-health-check.sh
 | Check | Warning | Critical |
 |---|---:|---:|
 | Disk temperature | 55°C | 70°C |
+| Reallocated sectors (ATA 5) | Above 0 | — |
+| Pending / uncorrectable sectors (ATA 197/198) | — | Above 0 |
+| Last SMART self-test | — | Failed |
+| NVMe media errors / critical warning | — | Above 0 / any flag |
 | Filesystem usage | 80% | 95% |
 | ZFS pool usage | 80% | 95% |
 | Memory usage | 80% | 90% |
