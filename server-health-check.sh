@@ -9,6 +9,9 @@
 #
 # QUICK INSTALL:
 #   sudo ./install.sh
+#
+# EXIT STATUS: 0 = everything OK, 1 = warnings or critical results,
+#              2 = could not run, or a report could not be sent
 ###############################################################################
 
 set -uo pipefail
@@ -27,8 +30,15 @@ fi
 
 if [[ -z "$NOTIFY_CHANNEL" ]]; then
     printf 'Error: Set NOTIFY_CHANNEL (telegram, discord, webhook, or email) before running.\n' >&2
-    exit 1
+    exit 2
 fi
+
+# Stops with exit status 2 if setting $1, needed for channel $2, is empty.
+require() {
+    [[ -n "${!1:-}" ]] && return 0
+    printf 'Error: Set %s for %s notifications.\n' "$1" "$2" >&2
+    exit 2
+}
 
 declare -a CHANNELS=()
 IFS=', ' read -r -a raw_channels <<< "$NOTIFY_CHANNEL"
@@ -37,23 +47,23 @@ for raw_ch in "${raw_channels[@]}"; do
     ch="${raw_ch,,}"
     case "$ch" in
         telegram)
-            : "${TELEGRAM_BOT_TOKEN:?Set TELEGRAM_BOT_TOKEN for Telegram notifications}"
-            : "${TELEGRAM_CHAT_ID:?Set TELEGRAM_CHAT_ID for Telegram notifications}"
+            require TELEGRAM_BOT_TOKEN Telegram
+            require TELEGRAM_CHAT_ID Telegram
             ;;
         discord)
-            : "${DISCORD_WEBHOOK_URL:?Set DISCORD_WEBHOOK_URL for Discord notifications}"
+            require DISCORD_WEBHOOK_URL Discord
             ;;
         webhook)
-            : "${WEBHOOK_URL:?Set WEBHOOK_URL for Webhook notifications}"
+            require WEBHOOK_URL Webhook
             ;;
         email)
-            : "${EMAIL_SMTP_URL:?Set EMAIL_SMTP_URL for Email notifications}"
-            : "${EMAIL_FROM:?Set EMAIL_FROM for Email notifications}"
-            : "${EMAIL_TO:?Set EMAIL_TO for Email notifications}"
+            require EMAIL_SMTP_URL Email
+            require EMAIL_FROM Email
+            require EMAIL_TO Email
             ;;
         *)
             printf 'Error: Unsupported NOTIFY_CHANNEL value "%s". Expected telegram, discord, webhook, or email.\n' "$raw_ch" >&2
-            exit 1
+            exit 2
             ;;
     esac
     CHANNELS+=("$ch")
@@ -61,7 +71,7 @@ done
 
 if (( ${#CHANNELS[@]} == 0 )); then
     printf 'Error: No valid notification channel configured in NOTIFY_CHANNEL.\n' >&2
-    exit 1
+    exit 2
 fi
 
 HOST="$(hostname -s)"
@@ -108,8 +118,18 @@ add_result() {
 }
 
 ok_icon()   { add_result "OK" "✅" "$1"; }
+info_icon() { add_result "OK" "ℹ️" "$1"; }
 warn_icon() { add_result "WARN" "⚠️" "$1"; }
 crit_icon() { add_result "CRITICAL" "🔴" "$1"; }
+
+# Runs a command with a time limit in seconds, so a dead network mount or a
+# failing drive cannot hang the report. Exit status is 124 or 137 on a timeout.
+limit() { timeout --foreground -k 2 "$@"; }
+timed_out() { [[ "$1" == 124 || "$1" == 137 ]]; }
+
+# Virtual machines and containers have no SMART data of their own.
+IS_VIRTUAL=0
+systemd-detect-virt -q 2>/dev/null && IS_VIRTUAL=1
 
 # Raw value of ATA SMART attribute $1 from `smartctl -A` output $2 (0 if absent).
 smart_raw() {
@@ -195,14 +215,29 @@ fi
 # --- 3. Filesystems (df) -----------------------------------------------------
 RPT+=$'\nFILESYSTEMS\n'
 
-while IFS= read -r line; do
-    [[ -z "$line" ]] && continue
+# Memory-backed and read-only image filesystems are left out.
+DF_ARGS=(-h "--output=source,fstype,size,used,pcent,target"
+    -x tmpfs -x devtmpfs -x squashfs -x efivarfs -x iso9660 -x udf)
 
-    FS_DEV=$(echo "$line" | awk '{print $1}')
-    FS_MNT=$(echo "$line" | awk '{print $2}')
-    FS_SIZE=$(echo "$line" | awk '{print $3}')
-    FS_USED=$(echo "$line" | awk '{print $4}')
-    FS_PCT=$(echo "$line" | awk '{gsub(/%/,"",$5); print $5+0}')
+DF_OUT="$(limit 20 df "${DF_ARGS[@]}" 2>/dev/null)"
+if timed_out "$?"; then
+    warn_icon "A network mount did not respond, so only local disks were checked"
+    DF_OUT="$(limit 20 df -l "${DF_ARGS[@]}" 2>/dev/null)"
+fi
+
+fs_count=0
+# The mount point is last so that one containing spaces is read whole.
+while read -r FS_DEV FS_TYPE FS_SIZE FS_USED FS_PCT FS_MNT; do
+    FS_PCT="${FS_PCT%\%}"
+    [[ "$FS_PCT" =~ ^[0-9]+$ && -n "$FS_MNT" ]] || continue
+    if [[ "$FS_MNT" != "/" ]]; then
+        # Container layers, as Docker uses, repeat the disk they are stored on.
+        [[ "$FS_TYPE" == "overlay" ]] && continue
+        # Every ZFS dataset shows its pool's space, which the ZFS section
+        # covers, so list only the ones that are filling up.
+        [[ "$FS_TYPE" == "zfs" ]] && (( FS_PCT < DISK_WARN_PCT )) && continue
+    fi
+    (( fs_count += 1 ))
 
     if (( FS_PCT >= DISK_CRIT_PCT )); then
         crit_icon "${FS_MNT} (${FS_DEV}): ${FS_PCT}% used (${FS_USED} of ${FS_SIZE})"
@@ -211,22 +246,28 @@ while IFS= read -r line; do
     else
         ok_icon "${FS_MNT}: ${FS_PCT}% used"
     fi
-done < <(df -h --output=source,target,size,used,pcent 2>/dev/null | grep '/dev/' | tail -n +2)
+done < <(tail -n +2 <<< "$DF_OUT")
+
+(( fs_count )) || warn_icon "Could not read disk space use"
 
 # --- 4. SMART / drive health & temperatures ------------------------------------
 RPT+=$'\nDRIVES\n'
 
-if (( HAS_SM == 0 )); then
+if (( HAS_SM == 0 && IS_VIRTUAL )); then
+    info_icon "Virtual server: drive health is checked on the host"
+elif (( HAS_SM == 0 )); then
     warn_icon "smartctl not installed"
 else
     # ZFS zvols (/dev/zd*) are virtual block devices and do not expose SMART.
     # Zero-size disks (for example an empty SD card reader) have no SMART data.
     mapfile -t smart_devices < <(
-        lsblk -dnpbo NAME,TYPE,SIZE 2>/dev/null \
+        limit 10 lsblk -dnpbo NAME,TYPE,SIZE 2>/dev/null \
             | awk '$2 == "disk" && $3 > 0 && $1 !~ /^\/dev\/zd[0-9]+$/ {print $1}'
     )
 
-    if (( ${#smart_devices[@]} == 0 )); then
+    if (( ${#smart_devices[@]} == 0 && IS_VIRTUAL )); then
+        info_icon "Virtual server: no physical disks to check"
+    elif (( ${#smart_devices[@]} == 0 )); then
         warn_icon "No physical disks found"
     fi
 
@@ -234,32 +275,37 @@ else
         [[ -b "$real_dev" ]] || continue
 
         # SMART overall health ("PASSED" or "FAILURE")
-        smart_out=$(smartctl -H "$real_dev" 2>/dev/null || true)
-        if echo "$smart_out" | grep -qi 'PASSED'; then
+        # SAS drives report "SMART Health Status: OK" instead.
+        smart_out=$(limit 15 smartctl -H "$real_dev" 2>/dev/null)
+        smart_status=$?
+        if timed_out "$smart_status"; then
+            warn_icon "${real_dev}: did not answer a SMART request"
+            continue
+        elif echo "$smart_out" | grep -Eqi 'PASSED|SMART Health Status:[[:space:]]*OK'; then
             ok_icon "${real_dev}: SMART passed"
         elif echo "$smart_out" | grep -Eqi 'FAILED|FAILURE|Failing'; then
             crit_icon "${real_dev}: SMART FAILED — replace drive!"
+        elif (( IS_VIRTUAL )); then
+            # A virtual disk has no SMART data. The host checks the real drive.
+            info_icon "${real_dev}: virtual disk, no SMART data"
+            continue
         else
             warn_icon "${real_dev}: SMART status unavailable"
         fi
 
-        # NVMe reports "Temperature: 35 Celsius". ATA SMART attributes 190/194
-        # store the current temperature in the raw value near the end of the row.
-        smart_attrs=$(smartctl -A "$real_dev" 2>/dev/null || true)
+        # NVMe reports "Temperature: 35 Celsius" and SAS "Current Drive
+        # Temperature: 35 C". ATA drives keep it at the start of the raw value
+        # (column 10) of attribute 194, or 190 if there is no 194. Other numbers
+        # can follow it, such as "36 (Min/Max 20/53)".
+        smart_attrs=$(limit 15 smartctl -A "$real_dev" 2>/dev/null || true)
         temp=$(awk '
-            /^[[:space:]]*Temperature:[[:space:]]*[0-9]+/ {
-                print $2
-                exit
-            }
-            /^[[:space:]]*(190|194)[[:space:]]/ || /Temperature_Celsius|Airflow_Temperature_Cel/ {
-                for (i = NF; i >= 1; i--) {
-                    if ($i ~ /^[0-9]+$/) {
-                        print $i
-                        exit
-                    }
-                }
-            }
+            /^[[:space:]]*Temperature:[[:space:]]*[0-9]+/ { print $2; found = 1; exit }
+            /^Current Drive Temperature:[[:space:]]*[0-9]+/ { print $4; found = 1; exit }
+            $1 == 194 || $1 == 190 { v = $10; sub(/[^0-9].*/, "", v); if (v != "") ata[$1] = v }
+            END { if (!found) print (194 in ata) ? ata[194] : ata[190] }
         ' <<< "$smart_attrs")
+        # A value outside this range is not a temperature.
+        [[ "$temp" =~ ^[0-9]+$ ]] && (( temp >= 1 && temp <= 150 )) || temp=""
 
         if [[ "$temp" =~ ^[0-9]+$ ]]; then
             if (( temp >= TEMP_CRIT_C )); then
@@ -295,7 +341,7 @@ else
         fi
 
         # Most recent SMART self-test (ATA log format: "# 1  Short offline ...").
-        last_test=$(smartctl -l selftest "$real_dev" 2>/dev/null | awk '/^# *1[[:space:]]/ {print; exit}')
+        last_test=$(limit 15 smartctl -l selftest "$real_dev" 2>/dev/null | awk '/^# *1[[:space:]]/ {print; exit}')
         if echo "$last_test" | grep -qi 'fail' && ! echo "$last_test" | grep -qi 'without error'; then
             crit_icon "${real_dev}: last SMART self-test failed ($(echo "$last_test" | awk '{$1=$2=""; print}' | xargs))"
         fi
@@ -316,9 +362,10 @@ else
         dev="/dev/${mdname}"
         [[ -e "$dev" ]] || continue
 
-        level=$(mdadm --detail "$dev" 2>/dev/null | grep 'Raid Level'   | sed 's/.*: *//')
-        state=$(mdadm --detail "$dev" 2>/dev/null | grep 'State :'      | sed 's/.*: //')
-        sync=$(mdadm --detail "$dev" 2>/dev/null | grep 'Rebuild Stat'  | sed 's/.*: //')
+        detail=$(limit 10 mdadm --detail "$dev" 2>/dev/null || true)
+        level=$(grep 'Raid Level'  <<< "$detail" | sed 's/.*: *//')
+        state=$(grep 'State :'     <<< "$detail" | sed 's/.*: //')
+        sync=$(grep 'Rebuild Stat' <<< "$detail" | sed 's/.*: //')
         mdstat_state=$(awk -v name="$mdname" '
             $1 == name { found=1; next }
             found && /^[[:space:]]/ { print; next }
@@ -351,7 +398,7 @@ if (( HAS_ZPOOL == 0 )); then
 else
     zpool_count=0
 
-    while IFS=$'\t' read -r pool health size alloc free capacity; do
+    while IFS=$'\t' read -r pool health size alloc _ capacity; do
         [[ -n "$pool" ]] || continue
         (( zpool_count += 1 ))
 
@@ -369,7 +416,7 @@ else
             ok_icon "$pool_result"
         fi
 
-        pool_status=$(zpool status "$pool" 2>/dev/null || true)
+        pool_status=$(limit 15 zpool status "$pool" 2>/dev/null || true)
         if [[ -z "$pool_status" ]]; then
             warn_icon "${pool}: unable to read detailed zpool status"
             continue
@@ -400,7 +447,7 @@ else
         if [[ -n "$data_errors" ]] && ! echo "$data_errors" | grep -qi 'No known data errors'; then
             crit_icon "${pool}: ${data_errors}"
         fi
-    done < <(zpool list -H -o name,health,size,alloc,free,capacity 2>/dev/null)
+    done < <(limit 15 zpool list -H -o name,health,size,alloc,free,capacity 2>/dev/null)
 
     if (( zpool_count == 0 )); then
         RPT+="ℹ️ No imported ZFS pools found"$'\n'
@@ -676,7 +723,8 @@ for ch in "${CHANNELS[@]}"; do
 done
 
 if (( delivery_failed != 0 )); then
-    exit 1
+    exit 2
 fi
 
-exit 0
+# The report was sent. Say whether it had anything in it to act on.
+[[ "$overall_status" == "OK" ]]

@@ -7,9 +7,14 @@ or **Email (SMTP)**.
 ## Checks
 
 - CPU load and memory use
-- Mounted filesystem usage
-- SMART health and temperature for physical disks (virtual ZFS volumes and
-  zero-size devices such as empty card readers are skipped)
+- Disk space on every mounted filesystem, including network mounts. Memory-backed
+  filesystems, read-only images, and Docker container layers are left out. ZFS
+  datasets are listed only when they are filling up, because the pool check
+  covers their space
+- SMART health and temperature for physical disks, including SAS drives (virtual
+  ZFS volumes and zero-size devices such as empty card readers are skipped). On a
+  virtual machine or container, a disk with no SMART data is noted without a
+  warning, because the host checks the real drive
 - Drive failure warning signs the overall SMART result can miss: reallocated,
   pending and offline-uncorrectable sectors (ATA attributes 5, 197 and 198), a
   failed most-recent self-test, and NVMe media errors or critical warnings
@@ -114,7 +119,14 @@ set -a; . /opt/server-health-check/.env; set +a
 /usr/local/sbin/server-health-check.sh
 ```
 
-The command exits with a non-zero status if notification delivery fails.
+| Exit status | Meaning |
+|---|---|
+| 0 | The report was sent and everything is OK |
+| 1 | The report was sent and has warnings or critical results |
+| 2 | It could not run, or a report could not be sent |
+
+Commands that could hang, such as reading a dead network mount or a failing
+drive, have time limits. The report says when one was cut short.
 
 ## Schedule it Manually
 
@@ -149,7 +161,11 @@ After=network-online.target
 Type=oneshot
 EnvironmentFile=/opt/server-health-check/.env
 ExecStart=/usr/local/sbin/server-health-check.sh
+SuccessExitStatus=1
 ```
+
+`SuccessExitStatus=1` stops systemd from marking a run as failed when the report
+was sent but has warnings in it.
 
 `/etc/systemd/system/server-health-check.timer` (every 3 days at 08:00):
 

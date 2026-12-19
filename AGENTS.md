@@ -28,7 +28,12 @@ When modifying `server-health-check.sh` or `install.sh`, preserve these design i
    - Route check outcomes through `ok_icon` (`✅`), `warn_icon` (`⚠️`), and `crit_icon` (`🔴`), which wrap `add_result`.
    - `overall_status` only escalates (`OK` -> `WARN` -> `CRITICAL`). Every `WARN` and `CRITICAL` entry is appended to `ISSUES=()` and surfaced in the `Why:` block at the top of the report.
    - Informational or skipped-feature lines (e.g., `ℹ️ No active md arrays — skipped`, `ℹ️ zpool not installed — skipped`) append directly to `RPT` rather than calling `add_result`, unless missing tooling is an actual health warning (`smartctl` missing, or `mdadm` missing while `md` arrays are active).
+   - Lines that are worth printing but are not a problem use `info_icon` (`ℹ️`), which does not change the status.
+   - Exit status: `0` = report sent and OK, `1` = report sent with warnings or critical results, `2` = could not run or could not send. The systemd unit sets `SuccessExitStatus=1`.
+   - Wrap calls that could hang (`df`, `lsblk`, `smartctl`, `mdadm`, `zpool`) in `limit <seconds>`.
 4. **Hardware & storage edge cases**:
+   - On virtual machines and containers (`IS_VIRTUAL`), a disk with no SMART data is an `info_icon` line, not a warning.
+   - Read the ATA temperature from the raw value (column 10) of attribute 194, then 190. Do not take the last number on the line.
    - Exclude virtual block devices (`/dev/zd*` ZFS zvols) and zero-size devices (`SIZE == 0`, e.g., empty card readers) from SMART enumeration.
    - Do not rely solely on `smartctl -H` (`PASSED`); preserve predictive failure checks for ATA attributes `5` (reallocated), `197` (pending), `198` (offline uncorrectable), NVMe media errors / critical warning flags, and failed SMART self-tests.
 5. **Notification delivery & dependencies**:

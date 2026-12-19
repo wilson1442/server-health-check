@@ -261,6 +261,8 @@ After=network-online.target
 Type=oneshot
 EnvironmentFile=${ENV_FILE}
 ExecStart=${INSTALL_BIN}
+# 1 means the report was sent and has warnings in it, which is not a failed run.
+SuccessExitStatus=1
 EOF
 
     cat > "$SYSTEMD_TIMER" <<EOF
