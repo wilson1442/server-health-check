@@ -1,7 +1,8 @@
 # Server Health Check
 
 A lightweight Bash script for Ubuntu and Proxmox hosts. It checks the server's
-health and sends one summary to Telegram.
+health and sends one summary report via **Telegram**, **Discord**, **Webhook**,
+or **Email (SMTP)**.
 
 ## Checks
 
@@ -21,7 +22,31 @@ Each result is marked OK, warning, or critical. The final status reflects the
 most severe result in the report. Warning and critical reports list the reasons
 at the top so the problem is immediately visible.
 
-## Install
+## Quick Install (Interactive)
+
+Clone the repository as `root` (or run the installer with `sudo`) and launch
+`install.sh`:
+
+```bash
+git clone https://github.com/wilson1442/server-health-check.git /opt/server-health-check
+cd /opt/server-health-check
+chmod +x install.sh
+sudo ./install.sh
+```
+
+The interactive installer walks you through:
+
+1. **Installing the script** (`Would you like to install the script? (Y/N)`) —
+   installs any missing `apt` prerequisites and copies `server-health-check.sh`
+   to `/usr/local/sbin/server-health-check.sh` (or exits gracefully on `N`).
+2. **Scheduling** (`Would you like to schedule this with systemd? (Y/N)`) —
+   creates and enables a `systemd` service + timer with your chosen schedule on
+   `Y`, or prints ready-to-paste `cron` setup commands on `N`.
+3. **Notification location** (`Telegram` / `Discord` / `Webhook` / `Email`) —
+   copies `.env.example` to `.env` (`chmod 600`) and populates the credentials
+   for your selected channel.
+
+## Manual Install
 
 These commands require root access.
 
@@ -32,6 +57,9 @@ apt install -y curl iproute2 procps util-linux smartmontools mdadm cron
 git clone https://github.com/wilson1442/server-health-check.git /opt/server-health-check
 cd /opt/server-health-check
 install -m 0755 server-health-check.sh /usr/local/sbin/server-health-check.sh
+cp .env.example .env
+chmod 600 .env
+nano .env
 ```
 
 `smartmontools` is optional, but without it the drive checks are skipped and a
@@ -40,28 +68,44 @@ is reported missing only when arrays are present. ZFS pools are checked when
 the `zpool` command (provided by `zfsutils-linux`) is available; otherwise that
 section is skipped without changing the overall status.
 
-## Configure Telegram
+## Configure Notifications (`.env`)
 
-1. Message [@BotFather](https://t.me/BotFather), run `/newbot`, and save the bot
-   token.
+Set `NOTIFY_CHANNEL` in `.env` to `telegram`, `discord`, `webhook`, or `email`
+(comma-separated combinations such as `telegram,discord` are also supported).
+Keep `.env` readable by `root` only (`chmod 600 .env`); `.env` is listed in
+`.gitignore` and must never be committed.
+
+### Telegram (`NOTIFY_CHANNEL=telegram`)
+
+1. Message [@BotFather](https://t.me/BotFather), run `/newbot`, and save
+   `TELEGRAM_BOT_TOKEN`.
 2. Add the bot to the destination chat and send a message there.
-3. Open the URL below with your token and find the destination's `chat.id`:
+3. Open `https://api.telegram.org/bot<YOUR_TOKEN>/getUpdates` to find the
+   destination's `chat.id` (`TELEGRAM_CHAT_ID`; group and channel IDs are
+   usually negative, such as `-1001234567890`).
 
-```text
-https://api.telegram.org/bot<YOUR_TOKEN>/getUpdates
-```
+### Discord (`NOTIFY_CHANNEL=discord`)
 
-Group and channel IDs are usually negative, such as `-1001234567890`.
+1. In Discord, open **Channel Settings → Integrations → Webhooks → New Webhook**.
+2. Copy the webhook URL into `DISCORD_WEBHOOK_URL`.
 
-4. Create `.env` from the example and fill in both values. Keep it readable by
-   root only. `.env` is listed in `.gitignore`; never commit it.
+### Generic Webhook (`NOTIFY_CHANNEL=webhook`)
 
-```bash
-cd /opt/server-health-check
-cp .env.example .env
-chmod 600 .env
-nano .env
-```
+1. Set `WEBHOOK_URL` to your HTTP(S) endpoint. The script sends a JSON `POST`
+   with `{"host", "status", "severity", "text"}` (compatible with Slack/Mattermost
+   incoming webhooks as well as custom automation endpoints).
+2. Optionally set `WEBHOOK_AUTH_HEADER` (for example `Bearer your-secret-token`)
+   to send an `Authorization` header.
+
+### Email via SMTP (`NOTIFY_CHANNEL=email`)
+
+Uses `curl`'s built-in SMTP client (no local MTA required):
+
+- `EMAIL_SMTP_URL` — e.g. `smtps://smtp.gmail.com:465` or `smtp://smtp.example.com:587`
+- `EMAIL_USER` / `EMAIL_PASSWORD` — SMTP username and password / app password
+  (leave blank for unauthenticated LAN relays)
+- `EMAIL_FROM` — sender email address
+- `EMAIL_TO` — recipient email address (comma-separated for multiple recipients)
 
 ## Test it
 
@@ -70,9 +114,11 @@ set -a; . /opt/server-health-check/.env; set +a
 /usr/local/sbin/server-health-check.sh
 ```
 
-The command exits with a non-zero status if Telegram delivery fails.
+The command exits with a non-zero status if notification delivery fails.
 
-## Schedule it
+## Schedule it Manually
+
+### Cron
 
 Open root's crontab:
 
@@ -81,21 +127,21 @@ crontab -e
 ```
 
 Add this line to run the check every four hours. It loads the credentials
-from `.env`, so the token never appears in the crontab:
+from `.env`, so secrets never appear in the crontab:
 
 ```cron
 0 */4 * * * set -a; . /opt/server-health-check/.env; set +a; /usr/local/sbin/server-health-check.sh >> /var/log/health-check.log 2>&1
 ```
 
-### Alternative: systemd timer
+### systemd timer
 
-systemd can read the same `.env` file directly:
+`systemd` can read the same `.env` file directly:
 
 `/etc/systemd/system/server-health-check.service`:
 
 ```ini
 [Unit]
-Description=Server health check report to Telegram
+Description=Server health check report
 Wants=network-online.target
 After=network-online.target
 

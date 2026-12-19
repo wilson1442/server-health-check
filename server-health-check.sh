@@ -1,22 +1,14 @@
 #!/usr/bin/env bash
 ###############################################################################
 # server-health-check.sh
-# Collects system health metrics and sends a formatted report via Telegram.
+# Collects system health metrics and sends a formatted report via Telegram,
+# Discord, Webhook, or Email (SMTP).
 #
 # PREREQUISITES (run as root):
 #   apt install -y curl iproute2 procps util-linux smartmontools mdadm cron
 #
-# SETUP:
-#   1. Create a Telegram bot with @BotFather -> get BOT_TOKEN
-#   2. Find your chat/group ID (CHAT_ID, numeric like -100xxxxxxxxx)
-#      Send a message to the bot in the target chat, then:
-#        curl "https://api.telegram.org/bot${BOT_TOKEN}/getUpdates" | \
-#          grep -o '"id":[^-]*' | head -1
-#   3. Install the script:
-#        install -m 0755 server-health-check.sh /usr/local/sbin/server-health-check.sh
-#   4. Add to root crontab (crontab -e), every 4 hours:
-#        0 */4 * * * env TELEGRAM_BOT_TOKEN="TOKEN" TELEGRAM_CHAT_ID="-ID" \
-#              /usr/local/sbin/server-health-check.sh >> /var/log/health-check.log 2>&1
+# QUICK INSTALL:
+#   sudo ./install.sh
 ###############################################################################
 
 set -uo pipefail
@@ -26,9 +18,51 @@ set -uo pipefail
 # tool calls work identically from cron and an interactive root shell.
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-# --- Config ------------------------------------------------------------------
-BOT_TOKEN="${TELEGRAM_BOT_TOKEN:?Set TELEGRAM_BOT_TOKEN before running}"
-CHAT_ID="${TELEGRAM_CHAT_ID:?Set TELEGRAM_CHAT_ID (group/channel ID) before running}"
+# --- Config & Channel Validation ---------------------------------------------
+NOTIFY_CHANNEL="${NOTIFY_CHANNEL:-}"
+if [[ -z "$NOTIFY_CHANNEL" && -n "${TELEGRAM_BOT_TOKEN:-}" ]]; then
+    # Backwards compatibility for .env files without NOTIFY_CHANNEL
+    NOTIFY_CHANNEL="telegram"
+fi
+
+if [[ -z "$NOTIFY_CHANNEL" ]]; then
+    printf 'Error: Set NOTIFY_CHANNEL (telegram, discord, webhook, or email) before running.\n' >&2
+    exit 1
+fi
+
+declare -a CHANNELS=()
+IFS=', ' read -r -a raw_channels <<< "$NOTIFY_CHANNEL"
+for raw_ch in "${raw_channels[@]}"; do
+    [[ -z "$raw_ch" ]] && continue
+    ch="${raw_ch,,}"
+    case "$ch" in
+        telegram)
+            : "${TELEGRAM_BOT_TOKEN:?Set TELEGRAM_BOT_TOKEN for Telegram notifications}"
+            : "${TELEGRAM_CHAT_ID:?Set TELEGRAM_CHAT_ID for Telegram notifications}"
+            ;;
+        discord)
+            : "${DISCORD_WEBHOOK_URL:?Set DISCORD_WEBHOOK_URL for Discord notifications}"
+            ;;
+        webhook)
+            : "${WEBHOOK_URL:?Set WEBHOOK_URL for Webhook notifications}"
+            ;;
+        email)
+            : "${EMAIL_SMTP_URL:?Set EMAIL_SMTP_URL for Email notifications}"
+            : "${EMAIL_FROM:?Set EMAIL_FROM for Email notifications}"
+            : "${EMAIL_TO:?Set EMAIL_TO for Email notifications}"
+            ;;
+        *)
+            printf 'Error: Unsupported NOTIFY_CHANNEL value "%s". Expected telegram, discord, webhook, or email.\n' "$raw_ch" >&2
+            exit 1
+            ;;
+    esac
+    CHANNELS+=("$ch")
+done
+
+if (( ${#CHANNELS[@]} == 0 )); then
+    printf 'Error: No valid notification channel configured in NOTIFY_CHANNEL.\n' >&2
+    exit 1
+fi
 
 HOST="$(hostname -s)"
 OSVER="$(grep PRETTY_NAME /etc/os-release 2>/dev/null | cut -d'"' -f2 || echo 'unknown')"
@@ -37,6 +71,7 @@ UPTIME_STR="$(uptime -p 2>/dev/null || uptime | sed 's/.*,//' | xargs)"
 HAS_SM=$(command -v smartctl &>/dev/null && echo 1 || echo 0)
 HAS_MD=$(command -v mdadm &>/dev/null && echo 1 || echo 0)
 HAS_ZPOOL=$(command -v zpool &>/dev/null && echo 1 || echo 0)
+
 # Thresholds
 TEMP_WARN_C=55
 TEMP_CRIT_C=70
@@ -83,13 +118,35 @@ smart_raw() {
     [[ "$v" =~ ^[0-9]+$ ]] && echo "$v" || echo 0
 }
 
+truncate_text() {
+    local text="$1"
+    local max_len="$2"
+    local suffix=$'\n... (truncated)'
+    local keep_len=$(( max_len - ${#suffix} ))
+
+    if (( ${#text} > max_len )); then
+        printf '%s%s' "${text:0:keep_len}" "$suffix"
+    else
+        printf '%s' "$text"
+    fi
+}
+
+json_escape() {
+    printf '%s' "$1" | sed \
+        -e 's/\\/\\\\/g' \
+        -e 's/"/\\"/g' \
+        -e $'s/\r/\\\\r/g' \
+        -e $'s/\t/\\\\t/g' \
+    | awk 'NR > 1 { printf "\\n" } { printf "%s", $0 }'
+}
+
 # --- 1. System overview ------------------------------------------------------
 RPT+="SYSTEM"$'\n'
 RPT+="OS: ${OSVER}"$'\n'
 RPT+="Uptime: ${UPTIME_STR}"$'\n'
 
 CPU_MODEL="$(grep -m1 '^model name' /proc/cpuinfo | cut -d':' -f2- | xargs 2>/dev/null || echo 'unknown')"
-N_CORES="$(egrep -c '^processor' /proc/cpuinfo)"
+N_CORES="$(grep -Ec '^processor' /proc/cpuinfo)"
 LOAD1="$(awk '{print $1}' < /proc/loadavg)"
 CUR_RATIO=$(awk "BEGIN{printf \"%.2f\", ${LOAD1}/${N_CORES}}")
 
@@ -411,18 +468,20 @@ case "$overall_status" in
     CRITICAL)
         emoji="🔴"
         status_label="CRITICAL"
+        discord_color=15158332
         ;;
     WARN)
         emoji="⚠️"
         status_label="WARNING"
+        discord_color=16776960
         ;;
     *)
         emoji="✅"
         status_label="GOOD"
+        discord_color=3066993
         ;;
 esac
 
-# --- Send to Telegram -------------------------------------------------------
 SUMMARY="🖥️ SERVER HEALTH — ${HOST}"$'\n'
 SUMMARY+="${emoji} Overall status: ${status_label}"$'\n'
 
@@ -433,50 +492,190 @@ if (( ${#ISSUES[@]} > 0 )); then
     done
 fi
 
-SUMMARY+=$'\n'
-message="${SUMMARY}${RPT}"
+full_message="${SUMMARY}"$'\n'"${RPT}"
 
-# Telegram has a 4096 char limit
-if (( ${#message} > 4000 )); then
-    message="${message:0:3997}"$'\n'"... (truncated)"
-fi
+# --- Notification Delivery --------------------------------------------------
+send_telegram() {
+    local tg_msg resp
+    tg_msg=$(truncate_text "$full_message" 4000)
 
-telegram_request() {
-    local -a form_args=(
-        --form-string "chat_id=${CHAT_ID}"
-        --form-string "text=${message}"
-    )
+    telegram_request() {
+        curl -sS --connect-timeout 5 --max-time 15 \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            --form-string "chat_id=${TELEGRAM_CHAT_ID}" \
+            --form-string "text=${tg_msg}"
+    }
 
-    curl -sS --connect-timeout 5 --max-time 15 \
-        "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
-        "${form_args[@]}"
-}
-
-send_tg() {
-    local resp
-
-    resp=$(telegram_request)
-    
+    resp=$(telegram_request || true)
     if echo "$resp" | grep -q '"ok":true'; then
         return 0
     fi
-    
-    # Rate-limit / network fallback (429 Too Many Requests)
+
     if echo "$resp" | grep -qi 'retry'; then
         sleep 15
-        resp=$(telegram_request)
-    fi
-    
-    if echo "$resp" | grep -q '"ok":true'; then
-        return 0
+        resp=$(telegram_request || true)
+        if echo "$resp" | grep -q '"ok":true'; then
+            return 0
+        fi
     fi
 
     printf 'Telegram API response: %s\n' "${resp:-<empty response>}" >&2
     return 1
 }
 
-if ! send_tg; then
-    printf 'Failed to send health report to Telegram.\n' >&2
+send_json_post() {
+    local label="$1"
+    local url="$2"
+    local payload="$3"
+    local auth_header="${4:-}"
+    local resp http_code body
+    local -a curl_args=(
+        -sS
+        --connect-timeout 5
+        --max-time 15
+        -H "Content-Type: application/json"
+        --data-raw "$payload"
+        -w $'\n%{http_code}'
+    )
+
+    if [[ -n "$auth_header" ]]; then
+        curl_args+=(-H "Authorization: ${auth_header}")
+    fi
+
+    resp=$(curl "${curl_args[@]}" "$url" || true)
+    http_code="${resp##*$'\n'}"
+    body="${resp%$'\n'*}"
+
+    if [[ "$http_code" =~ ^2[0-9][0-9]$ ]]; then
+        return 0
+    fi
+
+    if [[ "$http_code" == "429" || "$http_code" =~ ^5[0-9][0-9]$ ]]; then
+        sleep 15
+        resp=$(curl "${curl_args[@]}" "$url" || true)
+        http_code="${resp##*$'\n'}"
+        body="${resp%$'\n'*}"
+        if [[ "$http_code" =~ ^2[0-9][0-9]$ ]]; then
+            return 0
+        fi
+    fi
+
+    printf '%s HTTP %s: %s\n' "$label" "${http_code:-000}" "${body:-<empty response>}" >&2
+    return 1
+}
+
+send_discord() {
+    local header_text body_text payload
+    header_text=$(truncate_text "$SUMMARY" 1900)
+    body_text=$(truncate_text "$RPT" 4000)
+
+    payload=$(printf '{"content":"%s","embeds":[{"description":"%s","color":%d}]}' \
+        "$(json_escape "$header_text")" \
+        "$(json_escape "$body_text")" \
+        "$discord_color")
+
+    send_json_post "Discord webhook" "$DISCORD_WEBHOOK_URL" "$payload"
+}
+
+send_webhook() {
+    local payload
+    payload=$(printf '{"host":"%s","status":"%s","severity":"%s","text":"%s"}' \
+        "$(json_escape "$HOST")" \
+        "$(json_escape "$status_label")" \
+        "$(json_escape "$overall_status")" \
+        "$(json_escape "$full_message")")
+
+    send_json_post "Webhook" "$WEBHOOK_URL" "$payload" "${WEBHOOK_AUTH_HEADER:-}"
+}
+
+send_email() {
+    local subject date_hdr email_payload addr
+    local -a rcpt_args=()
+    local -a curl_args=(
+        -sS
+        --connect-timeout 10
+        --max-time 30
+        --url "$EMAIL_SMTP_URL"
+        --mail-from "$EMAIL_FROM"
+    )
+
+    if [[ "$EMAIL_SMTP_URL" == smtps://* || "$EMAIL_SMTP_URL" == *:587 || "$EMAIL_SMTP_URL" == *:587/* ]]; then
+        curl_args+=(--ssl-reqd)
+    else
+        curl_args+=(--ssl)
+    fi
+
+    if [[ -n "${EMAIL_USER:-}" ]]; then
+        curl_args+=(--user "${EMAIL_USER}:${EMAIL_PASSWORD:-}")
+    fi
+
+    IFS=',' read -r -a raw_rcpts <<< "$EMAIL_TO"
+    for addr in "${raw_rcpts[@]}"; do
+        addr="$(xargs <<< "$addr")"
+        [[ -n "$addr" ]] && rcpt_args+=(--mail-rcpt "$addr")
+    done
+
+    if (( ${#rcpt_args[@]} == 0 )); then
+        printf 'Email delivery failed: no valid recipients in EMAIL_TO.\n' >&2
+        return 1
+    fi
+
+    subject="[${status_label}] Server Health — ${HOST}"
+    date_hdr="$(date -R 2>/dev/null || date)"
+
+    email_payload="From: ${EMAIL_FROM}"$'\n'
+    email_payload+="To: ${EMAIL_TO}"$'\n'
+    email_payload+="Subject: ${subject}"$'\n'
+    email_payload+="Date: ${date_hdr}"$'\n'
+    email_payload+="MIME-Version: 1.0"$'\n'
+    email_payload+="Content-Type: text/plain; charset=UTF-8"$'\n'
+    email_payload+="Content-Transfer-Encoding: 8bit"$'\n\n'
+    email_payload+="${full_message}"
+
+    if printf '%s\n' "$email_payload" | sed $'s/$/\r/' | curl "${curl_args[@]}" "${rcpt_args[@]}" --upload-file -; then
+        return 0
+    fi
+
+    sleep 15
+    if printf '%s\n' "$email_payload" | sed $'s/$/\r/' | curl "${curl_args[@]}" "${rcpt_args[@]}" --upload-file -; then
+        return 0
+    fi
+
+    printf 'Email SMTP delivery failed via %s.\n' "$EMAIL_SMTP_URL" >&2
+    return 1
+}
+
+delivery_failed=0
+for ch in "${CHANNELS[@]}"; do
+    case "$ch" in
+        telegram)
+            if ! send_telegram; then
+                printf 'Failed to send health report to Telegram.\n' >&2
+                delivery_failed=1
+            fi
+            ;;
+        discord)
+            if ! send_discord; then
+                printf 'Failed to send health report to Discord.\n' >&2
+                delivery_failed=1
+            fi
+            ;;
+        webhook)
+            if ! send_webhook; then
+                printf 'Failed to send health report to Webhook.\n' >&2
+                delivery_failed=1
+            fi
+            ;;
+        email)
+            if ! send_email; then
+                printf 'Failed to send health report via Email.\n' >&2
+                delivery_failed=1
+            fi
+            ;;
+    esac
+done
+
+if (( delivery_failed != 0 )); then
     exit 1
 fi
 
