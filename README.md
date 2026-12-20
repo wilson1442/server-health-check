@@ -15,6 +15,10 @@ or **Email (SMTP)**.
   ZFS volumes and zero-size devices such as empty card readers are skipped). On a
   virtual machine or container, a disk with no SMART data is noted without a
   warning, because the host checks the real drive
+- Physical drives behind a MegaRAID or Dell PERC hardware RAID controller, listed
+  as `RAID drive 0`, `RAID drive 1`, and so on. The state of the array itself,
+  such as degraded or rebuilding, is not checked. Use the controller's own tool
+  for that (`storcli` or `perccli`)
 - Drive failure warning signs the overall SMART result can miss: reallocated,
   pending and offline-uncorrectable sectors (ATA attributes 5, 197 and 198), a
   failed most-recent self-test, and NVMe media errors or critical warnings

@@ -271,33 +271,64 @@ else
         warn_icon "No physical disks found"
     fi
 
-    for real_dev in "${smart_devices[@]}"; do
-        [[ -b "$real_dev" ]] || continue
+    # Drives behind a MegaRAID or Dell PERC controller, as "PATH TYPE". They are
+    # found with a scan the first time a disk turns out to be a RAID volume, and
+    # checked after the disks above.
+    raid_drives=()
+    raid_scanned=0
 
-        # SMART overall health ("PASSED" or "FAILURE")
+    for (( i = 0; i < ${#smart_devices[@]} + ${#raid_drives[@]}; i++ )); do
+        if (( i < ${#smart_devices[@]} )); then
+            real_dev="${smart_devices[i]}"
+            smart_target=("$real_dev")
+            [[ -b "$real_dev" ]] || continue
+        else
+            read -r raid_path raid_type <<< "${raid_drives[i - ${#smart_devices[@]}]}"
+            real_dev="RAID drive ${raid_type##*,} (${raid_path})"
+            smart_target=(-d "$raid_type" "$raid_path")
+        fi
+
+        # SMART overall health. Match the drive's own verdict only: "failed" also
+        # appears in messages about not being able to read the drive.
         # SAS drives report "SMART Health Status: OK" instead.
-        smart_out=$(limit 15 smartctl -H "$real_dev" 2>/dev/null)
+        smart_out=$(limit 15 smartctl -H "${smart_target[@]}" 2>/dev/null)
         smart_status=$?
         if timed_out "$smart_status"; then
             warn_icon "${real_dev}: did not answer a SMART request"
             continue
-        elif echo "$smart_out" | grep -Eqi 'PASSED|SMART Health Status:[[:space:]]*OK'; then
+        elif (( i < ${#smart_devices[@]} )) && grep -q 'DELL or MegaRaid controller' <<< "$smart_out"; then
+            if (( raid_scanned == 0 )); then
+                raid_scanned=1
+                mapfile -t raid_drives < <(
+                    limit 15 smartctl --scan 2>/dev/null \
+                        | awk '$2 == "-d" && $3 ~ /megaraid,[0-9]+$/ {print $1, $3}'
+                )
+            fi
+            if (( ${#raid_drives[@]} > 0 )); then
+                info_icon "${real_dev}: hardware RAID volume, its drives are checked below"
+            else
+                warn_icon "${real_dev}: hardware RAID volume, and its drives could not be found"
+            fi
+            continue
+        elif echo "$smart_out" | grep -Eqi 'test result:[[:space:]]*PASSED|SMART Health Status:[[:space:]]*OK'; then
             ok_icon "${real_dev}: SMART passed"
-        elif echo "$smart_out" | grep -Eqi 'FAILED|FAILURE|Failing'; then
+        elif echo "$smart_out" | grep -Eqi 'test result:[[:space:]]*FAILED|SMART Health Status:[[:space:]]*[^[:space:]]'; then
             crit_icon "${real_dev}: SMART FAILED — replace drive!"
         elif (( IS_VIRTUAL )); then
             # A virtual disk has no SMART data. The host checks the real drive.
             info_icon "${real_dev}: virtual disk, no SMART data"
             continue
         else
-            warn_icon "${real_dev}: SMART status unavailable"
+            # Say why, using the message smartctl gave.
+            reason=$(grep -Eim1 'failed|unable|unknown|unavailable|not support|lacks|disabled' <<< "$smart_out" || true)
+            warn_icon "${real_dev}: SMART status unavailable${reason:+ (${reason:0:150})}"
         fi
 
         # NVMe reports "Temperature: 35 Celsius" and SAS "Current Drive
         # Temperature: 35 C". ATA drives keep it at the start of the raw value
         # (column 10) of attribute 194, or 190 if there is no 194. Other numbers
         # can follow it, such as "36 (Min/Max 20/53)".
-        smart_attrs=$(limit 15 smartctl -A "$real_dev" 2>/dev/null || true)
+        smart_attrs=$(limit 15 smartctl -A "${smart_target[@]}" 2>/dev/null || true)
         temp=$(awk '
             /^[[:space:]]*Temperature:[[:space:]]*[0-9]+/ { print $2; found = 1; exit }
             /^Current Drive Temperature:[[:space:]]*[0-9]+/ { print $4; found = 1; exit }
@@ -341,7 +372,7 @@ else
         fi
 
         # Most recent SMART self-test (ATA log format: "# 1  Short offline ...").
-        last_test=$(limit 15 smartctl -l selftest "$real_dev" 2>/dev/null | awk '/^# *1[[:space:]]/ {print; exit}')
+        last_test=$(limit 15 smartctl -l selftest "${smart_target[@]}" 2>/dev/null | awk '/^# *1[[:space:]]/ {print; exit}')
         if echo "$last_test" | grep -qi 'fail' && ! echo "$last_test" | grep -qi 'without error'; then
             crit_icon "${real_dev}: last SMART self-test failed ($(echo "$last_test" | awk '{$1=$2=""; print}' | xargs))"
         fi

@@ -33,6 +33,8 @@ When modifying `server-health-check.sh` or `install.sh`, preserve these design i
    - Wrap calls that could hang (`df`, `lsblk`, `smartctl`, `mdadm`, `zpool`) in `limit <seconds>`.
 4. **Hardware & storage edge cases**:
    - On virtual machines and containers (`IS_VIRTUAL`), a disk with no SMART data is an `info_icon` line, not a warning.
+   - Take a SMART failure only from the drive's own verdict (`test result: FAILED` or a `SMART Health Status:` other than `OK`). Never match a bare "failed": `smartctl` also prints it when it cannot read a drive, which is a warning.
+   - When `smartctl` reports a "DELL or MegaRaid controller", find the drives with `smartctl --scan` and check each with `-d megaraid,N`.
    - Read the ATA temperature from the raw value (column 10) of attribute 194, then 190. Do not take the last number on the line.
    - Exclude virtual block devices (`/dev/zd*` ZFS zvols) and zero-size devices (`SIZE == 0`, e.g., empty card readers) from SMART enumeration.
    - Do not rely solely on `smartctl -H` (`PASSED`); preserve predictive failure checks for ATA attributes `5` (reallocated), `197` (pending), `198` (offline uncorrectable), NVMe media errors / critical warning flags, and failed SMART self-tests.
