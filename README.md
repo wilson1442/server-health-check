@@ -39,17 +39,22 @@ chmod +x install.sh
 sudo ./install.sh
 ```
 
-The interactive installer walks you through:
+The interactive installer explains each step before it asks. Nothing is changed
+until you answer `Y` to the first question:
 
-1. **Installing the script** (`Would you like to install the script? (Y/N)`) —
-   installs any missing `apt` prerequisites and copies `server-health-check.sh`
-   to `/usr/local/sbin/server-health-check.sh` (or exits gracefully on `N`).
-2. **Scheduling** (`Would you like to schedule this with systemd? (Y/N)`) —
+1. **Installing the script** (`Install the health check? (Y/N)`) — lists the
+   missing `apt` packages, what each is for, and any others `apt` will add with
+   them. `Y` installs them and copies `server-health-check.sh` to
+   `/usr/local/sbin/server-health-check.sh`. `N` exits without changes.
+2. **Scheduling** (`Schedule it with systemd? (Y/N)`) —
    creates and enables a `systemd` service + timer with your chosen schedule on
    `Y`, or prints ready-to-paste `cron` setup commands on `N`.
 3. **Notification location** (`Telegram` / `Discord` / `Webhook` / `Email`) —
    copies `.env.example` to `.env` (`chmod 600`) and populates the credentials
    for your selected channel.
+
+It finishes by listing where the script, settings, and schedule are. Set
+`NO_COLOR=1` to turn off bold headings.
 
 ## Manual Install
 

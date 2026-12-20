@@ -6,6 +6,8 @@
 #   2. Prompts to schedule via systemd timer (or displays cron setup commands)
 #   3. Prompts for notification channel (Telegram / Discord / Webhook / Email)
 #      and populates .env (mode 0600) from .env.example
+#
+# Each step says what it will do before it asks. Set NO_COLOR=1 to turn off color.
 ###############################################################################
 
 set -uo pipefail
@@ -29,6 +31,146 @@ REQUIRED_PKGS=(
     mdadm
     cron
 )
+
+# --- Explanations ------------------------------------------------------------
+BOLD="" RESET=""
+if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-dumb}" != "dumb" ]]; then
+    BOLD=$'\033[1m' RESET=$'\033[0m'
+fi
+
+heading() { printf '\n%s%s%s\n\n' "$BOLD" "$1" "$RESET"; }
+
+package_purpose() {
+    case "$1" in
+        curl)          printf 'sends the report' ;;
+        iproute2)      printf 'reads network addresses and routes' ;;
+        procps)        printf 'reads memory use and uptime' ;;
+        util-linux)    printf 'lists the disks' ;;
+        smartmontools) printf 'reads drive health and temperature' ;;
+        mdadm)         printf 'reads Linux software RAID status' ;;
+        cron)          printf 'runs it on a schedule, if you do not use systemd' ;;
+    esac
+}
+
+# Fills MISSING_PKGS with the required packages that are not installed.
+MISSING_PKGS=()
+find_missing_packages() {
+    local pkg
+    MISSING_PKGS=()
+    command -v apt-get &>/dev/null || return 0
+    for pkg in "${REQUIRED_PKGS[@]}"; do
+        # A removed package can leave its settings behind, which is not installed.
+        [[ "$(dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null)" == "installed" ]] \
+            || MISSING_PKGS+=("$pkg")
+    done
+}
+
+# Lists the other packages apt would add along with the missing ones. This is a
+# simulation and installs nothing. Fails if apt cannot work it out.
+extra_packages() {
+    local plan pkg
+    plan="$(LC_ALL=C timeout 30 apt-get -s install "${MISSING_PKGS[@]}" 2>/dev/null)" || return 1
+    while read -r pkg; do
+        [[ " ${MISSING_PKGS[*]} " == *" ${pkg} "* ]] || printf '%s ' "$pkg"
+    done < <(awk '$1 == "Inst" { print $2 }' <<< "$plan")
+}
+
+explain_setup() {
+    heading "SERVER HEALTH CHECK SETUP"
+    cat <<'EOF'
+This sets up a script that checks CPU load, memory, disk space, drive health,
+RAID, ZFS, and the network, then sends you a report. It only reads the server's
+status. It does not repair or change anything it checks.
+
+Setup has three steps:
+  1. Install the script and the packages it needs
+  2. Choose how often it runs
+  3. Choose where the report is sent
+
+Nothing is changed until you answer Y to step 1.
+EOF
+}
+
+explain_install() {
+    local pkg extras
+    heading "STEP 1 OF 3: INSTALL"
+    printf 'Answering Y will:\n\n'
+    if ! command -v apt-get &>/dev/null; then
+        printf '  - Skip packages, because this server does not use apt\n'
+    elif (( ${#MISSING_PKGS[@]} == 0 )); then
+        printf '  - Install no packages. Everything it needs is already here\n'
+    else
+        printf '  - Install these packages with apt:\n'
+        for pkg in "${MISSING_PKGS[@]}"; do
+            printf '      %-14s %s\n' "$pkg" "$(package_purpose "$pkg")"
+        done
+        if ! extras="$(extra_packages)"; then
+            printf '    apt may add other packages that these depend on.\n'
+        elif [[ -n "$extras" ]]; then
+            printf '    apt will also add packages that go with them:\n'
+            fold -s -w 68 <<< "${extras% }" | sed 's/^/      /'
+        fi
+        if [[ " ${MISSING_PKGS[*]} " == *" smartmontools "* || " ${MISSING_PKGS[*]} " == *" mdadm "* ]]; then
+            printf '    smartmontools and mdadm also turn on their own background services,\n'
+            printf '    which watch drives and RAID arrays.\n'
+        fi
+    fi
+    if [[ -f "$INSTALL_BIN" ]]; then
+        printf '  - Replace the installed script with this copy:\n      %s\n' "$INSTALL_BIN"
+    else
+        printf '  - Copy the script to:\n      %s\n' "$INSTALL_BIN"
+    fi
+    printf '\nAnswering N exits without changing anything.\n\n'
+}
+
+explain_schedule() {
+    heading "STEP 2 OF 3: SCHEDULE"
+    cat <<'EOF'
+systemd is the service manager built into this server. It can run the check for
+you on a schedule, so reports arrive without you logging in.
+
+  Y  Choose how often it runs. This adds a service and a timer named
+     server-health-check, which start once step 3 is finished.
+  N  Add no schedule. You are shown a line you can add to cron yourself.
+EOF
+    if [[ -f "$SYSTEMD_TIMER" ]]; then
+        printf '\nA timer already exists. Y replaces its schedule and N leaves it as it is.\n'
+    fi
+    printf '\n'
+}
+
+explain_notifications() {
+    local current=""
+    heading "STEP 3 OF 3: WHERE TO SEND THE REPORT"
+    cat <<EOF
+The report goes to the service you choose. It includes this server's name and
+its IP addresses, so pick somewhere private. Your answers are saved in a file
+that only root can read:
+  ${ENV_FILE}
+EOF
+    [[ -f "$ENV_FILE" ]] && current="$(sed -n 's/^NOTIFY_CHANNEL=//p' "$ENV_FILE" | tail -n 1 | tr -d "\"'")"
+    if [[ -n "$current" ]]; then
+        printf '\nReports go to %s now. Your choice here replaces that.\n' "$current"
+    fi
+    printf '\n'
+}
+
+explain_done() {
+    heading "SETUP COMPLETE"
+    printf 'Script:    %s\n' "$INSTALL_BIN"
+    printf 'Settings:  %s\n' "$ENV_FILE"
+    if (( USE_SYSTEMD == 1 )); then
+        printf 'Schedule:  %s\n' "$TIMER_DESC"
+        printf '\nSee the next run:    systemctl list-timers server-health-check.timer\n'
+        printf 'Stop the schedule:   systemctl disable --now server-health-check.timer\n'
+    elif [[ -f "$SYSTEMD_TIMER" ]]; then
+        printf 'Schedule:  existing systemd timer, not changed\n'
+    else
+        printf 'Schedule:  none, unless you add the cron line shown above\n'
+    fi
+    printf '\nSend a report now to test it:\n'
+    printf '  set -a; . %s; set +a; %s\n' "$ENV_FILE" "$INSTALL_BIN"
+}
 
 # --- Prompt Helpers ----------------------------------------------------------
 ask_yes_no() {
@@ -156,7 +298,7 @@ set_env_var() {
 }
 
 # --- Package & Script Installation -------------------------------------------
-install_packages_and_script() {
+check_can_install() {
     if (( EUID != 0 )); then
         printf 'Error: Root privileges are required to install packages and files.\n' >&2
         printf 'Please re-run with sudo: sudo %s\n' "$0" >&2
@@ -167,19 +309,13 @@ install_packages_and_script() {
         printf 'Error: Cannot find %s.\n' "$SRC_SCRIPT" >&2
         exit 1
     fi
+}
 
+install_packages_and_script() {
     if command -v apt-get &>/dev/null; then
-        local -a missing_pkgs=()
-        local pkg
-        for pkg in "${REQUIRED_PKGS[@]}"; do
-            if ! dpkg -s "$pkg" &>/dev/null; then
-                missing_pkgs+=("$pkg")
-            fi
-        done
-
-        if (( ${#missing_pkgs[@]} > 0 )); then
-            printf 'Installing missing prerequisite packages: %s\n' "${missing_pkgs[*]}"
-            if ! apt-get update || ! DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing_pkgs[@]}"; then
+        if (( ${#MISSING_PKGS[@]} > 0 )); then
+            printf '\nInstalling packages: %s\n' "${MISSING_PKGS[*]}"
+            if ! apt-get update || ! DEBIAN_FRONTEND=noninteractive apt-get install -y "${MISSING_PKGS[@]}"; then
                 printf 'Error: Failed to install prerequisite apt packages.\n' >&2
                 exit 1
             fi
@@ -195,17 +331,17 @@ install_packages_and_script() {
         exit 1
     fi
 
-    printf 'Installed %s -> %s\n\n' "$SRC_SCRIPT" "$INSTALL_BIN"
+    printf 'Installed %s\n' "$INSTALL_BIN"
 }
 
 # --- Scheduling Helpers ------------------------------------------------------
 select_systemd_schedule() {
     local choice custom_cal
-    printf '\nSelect a systemd timer schedule:\n'
+    printf '\nHow often should it run?\n'
     printf '  1) Every 4 hours\n'
     printf '  2) Daily at 08:00\n'
     printf '  3) Every 3 days at 08:00\n'
-    printf '  4) Custom systemd OnCalendar expression\n'
+    printf '  4) Custom, written as a systemd OnCalendar expression\n'
 
     while true; do
         read -r -p 'Schedule choice [1-4] (default: 1): ' choice || { printf '\nAborted.\n' >&2; exit 1; }
@@ -300,11 +436,11 @@ print_cron_instructions() {
 # --- Notification Configuration ----------------------------------------------
 configure_notifications() {
     local choice channel
-    printf 'Select notification location:\n'
-    printf '  1) Telegram\n'
-    printf '  2) Discord\n'
-    printf '  3) Webhook\n'
-    printf '  4) Email\n'
+    printf 'Where should reports go?\n'
+    printf '  1) Telegram  needs a bot token and a chat ID\n'
+    printf '  2) Discord   needs a channel webhook URL\n'
+    printf '  3) Webhook   needs the URL of a service that accepts JSON\n'
+    printf '  4) Email     needs your mail provider'\''s SMTP address and login\n'
 
     while true; do
         read -r -p 'Choice [1-4 or Telegram/Discord/Webhook/Email]: ' choice || { printf '\nAborted.\n' >&2; exit 1; }
@@ -324,6 +460,8 @@ configure_notifications() {
     case "$channel" in
         telegram)
             local bot_token chat_id
+            printf '\nMessage @BotFather in Telegram and send /newbot to get a bot token. The\n'
+            printf 'README explains how to find the chat ID. The token stays hidden as you type.\n\n'
             bot_token="$(prompt_secret 'Enter TELEGRAM_BOT_TOKEN' 1)"
             chat_id="$(prompt_required 'Enter TELEGRAM_CHAT_ID (e.g. -1001234567890)')"
             set_env_var "TELEGRAM_BOT_TOKEN" "$bot_token"
@@ -331,6 +469,7 @@ configure_notifications() {
             ;;
         discord)
             local discord_url
+            printf '\nIn Discord, open Channel Settings > Integrations > Webhooks to create one.\n\n'
             discord_url="$(prompt_required 'Enter DISCORD_WEBHOOK_URL')"
             set_env_var "DISCORD_WEBHOOK_URL" "$discord_url"
             ;;
@@ -343,6 +482,8 @@ configure_notifications() {
             ;;
         email)
             local smtp_url email_user email_pass email_from email_to
+            printf '\nGmail and some other providers need an app password instead of your normal\n'
+            printf 'one. The password stays hidden as you type.\n\n'
             smtp_url="$(prompt_required 'Enter EMAIL_SMTP_URL (e.g. smtps://smtp.gmail.com:465 or smtp://smtp.example.com:587)')"
             email_from="$(prompt_required 'Enter EMAIL_FROM (sender address)')"
             email_to="$(prompt_required 'Enter EMAIL_TO (recipient address, comma-separated allowed)')"
@@ -363,8 +504,13 @@ configure_notifications() {
 }
 
 # --- Main Flow ---------------------------------------------------------------
-if ! ask_yes_no "Would you like to install the script? (Y/N)"; then
-    printf 'Installation cancelled.\n'
+check_can_install
+find_missing_packages
+explain_setup
+explain_install
+
+if ! ask_yes_no "Install the health check? (Y/N)"; then
+    printf 'Nothing was changed.\n'
     exit 0
 fi
 
@@ -374,20 +520,20 @@ USE_SYSTEMD=0
 ON_CALENDAR=""
 TIMER_DESC=""
 
-if ask_yes_no "Would you like to schedule this with systemd? (Y/N)"; then
+explain_schedule
+if ask_yes_no "Schedule it with systemd? (Y/N)"; then
     USE_SYSTEMD=1
     select_systemd_schedule
-    printf '\n'
 else
     print_cron_instructions
 fi
 
+explain_notifications
 configure_notifications
 
 if (( USE_SYSTEMD == 1 )); then
     install_systemd_units
 fi
 
-printf '\nSetup complete! Run a manual test anytime with:\n'
-printf '  set -a; . %s; set +a; %s\n' "$ENV_FILE" "$INSTALL_BIN"
+explain_done
 exit 0

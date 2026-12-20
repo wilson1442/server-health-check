@@ -42,6 +42,7 @@ When modifying `server-health-check.sh` or `install.sh`, preserve these design i
    - Respect payload limits and protocol rules: Telegram 4,000-char cap (`--form-string`), Discord 1,900-char `content` + 4,000-char embed `description`, proper JSON escaping via `json_escape`, RFC 5322 CRLF line endings for `curl` SMTP uploads, single 15s retry on rate-limit/transient failures, and non-zero exit (`exit 1`) on delivery failure.
 6. **Installer & `.env` compatibility**:
    - `install.sh` must carry all keys from `.env.example` into `.env` with `chmod 600` permissions, writing values in a format compatible with **both** Bash (`set -a; . .env; set +a`) and `systemd` (`EnvironmentFile=`).
+   - Explain each step in plain words before its prompt (the `explain_*` functions), and change nothing before the first `Y`. When adding to `REQUIRED_PKGS`, add its purpose to `package_purpose`.
    - Keep the interactive prompt flow in `install.sh`:
      1. Confirm script installation (`Y` installs missing `apt` packages + script; `N` exits `0` gracefully).
      2. Confirm `systemd` scheduling (`Y` configures service + timer; `N` prints `cron` setup commands).
